@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Команда запуска
-curl -fsSL https://raw.githubusercontent.com/kifchandr/ahrinodemaker/main/ahrinodemaker | sudo python3
+Команда запуска (под root; без root — `| sudo python3`, если sudo есть)
+curl -fsSL https://raw.githubusercontent.com/kifchandr/ahrinodemaker/main/ahrinodemaker | python3
 
 Либо установить как команду и запускать потом просто `sudo ahrinodemaker`:
 sudo curl -fsSL https://raw.githubusercontent.com/kifchandr/ahrinodemaker/main/ahrinodemaker \
@@ -169,6 +169,158 @@ def _apt_quiet(args: list[str]) -> subprocess.CompletedProcess:
                           env=env, text=True, capture_output=True)
 
 
+# ------------------------------------------------------------------ #
+# Источники пакетов Ubuntu: неполные у некоторых хостеров
+# ------------------------------------------------------------------ #
+# Встречаются образы, где в источниках одна строка «deb … <релиз> main»: без
+# universe, без <релиз>-updates и <релиз>-security. С такими источниками не
+# ставится ни pip, ни questionary для меню (они в universe), а главное —
+# сервер вообще не получает обновлений безопасности: на живой ноде так стояло
+# ядро 7.0.0-14 при уже выпущенном исправлении критической CVE в 7.0.0-43.
+# Поэтому чиним сразу при запуске, до установки модулей: пишем стандартный
+# ubuntu.sources — такой же, как в обычной установке Ubuntu, — с зеркалом
+# хостера, а прежние строки Ubuntu отключаем, сохранив копию.
+UBUNTU_SOURCES = "/etc/apt/sources.list.d/ubuntu.sources"
+UBUNTU_COMPONENTS = ("main", "restricted", "universe", "multiverse")
+
+
+def _os_release_values() -> dict:
+    values = {}
+    try:
+        with open("/etc/os-release", encoding="utf-8") as f:
+            for line in f:
+                key, sep, value = line.strip().partition("=")
+                if sep:
+                    values[key] = value.strip().strip('"')
+    except OSError:
+        pass
+    return values
+
+
+def _is_ubuntu_uri(uri: str) -> bool:
+    uri = uri.rstrip("/")
+    return uri.endswith("/ubuntu") or uri.endswith("/ubuntu-ports")
+
+
+def _ubuntu_entries() -> list:
+    """(файл, URI, набор, компоненты) для всех строк deb, ведущих в Ubuntu."""
+    entries = []
+    paths = ["/etc/apt/sources.list"]
+    try:
+        names = sorted(os.listdir("/etc/apt/sources.list.d"))
+    except OSError:
+        names = []
+    paths += [os.path.join("/etc/apt/sources.list.d", n) for n in names]
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            continue
+        if path.endswith(".sources"):
+            # deb822: абзацы «Ключ: значение», в каждом несколько URI и наборов
+            for block in re.split(r"\n\s*\n", text):
+                fields = {}
+                for line in block.splitlines():
+                    if line.startswith("#") or ":" not in line:
+                        continue
+                    key, _, value = line.partition(":")
+                    fields[key.strip().lower()] = value.split()
+                if "deb" not in fields.get("types", []):
+                    continue
+                if fields.get("enabled", ["yes"])[0].lower() == "no":
+                    continue
+                for uri in fields.get("uris", []):
+                    if _is_ubuntu_uri(uri):
+                        for suite in fields.get("suites", []):
+                            entries.append((path, uri, suite,
+                                            set(fields.get("components", []))))
+        elif path.endswith(".list"):
+            for line in text.splitlines():
+                line = re.sub(r"\[[^\]]*\]", "", line.split("#", 1)[0]).split()
+                if len(line) >= 3 and line[0] == "deb" and _is_ubuntu_uri(line[1]):
+                    entries.append((path, line[1], line[2], set(line[3:])))
+    return entries
+
+
+def ensure_ubuntu_sources() -> None:
+    """Дописать недостающие universe, -updates и -security. Тихо, если всё на месте."""
+    release = _os_release_values()
+    codename = release.get("VERSION_CODENAME") or release.get("UBUNTU_CODENAME")
+    if release.get("ID") != "ubuntu" or not codename:
+        return
+    if not os.path.isfile("/usr/share/keyrings/ubuntu-archive-keyring.gpg"):
+        return
+    entries = _ubuntu_entries()
+    if not entries:
+        return          # своё устройство источников — не наше дело
+
+    needed = {codename, f"{codename}-updates", f"{codename}-security"}
+    have = {}
+    for _path, _uri, suite, comps in entries:
+        have.setdefault(suite, set()).update(comps)
+    missing = sorted(s for s in needed
+                     if not {"main", "universe"} <= have.get(s, set()))
+    if not missing:
+        return
+
+    # Зеркало хостера оставляем: оно обычно ближе. Безопасность — с
+    # security.ubuntu.com, как в стандартной установке; для arm и прочих
+    # архитектур весь архив, включая безопасность, живёт на ports.
+    mirror = next((uri for _p, uri, suite, _c in entries if suite == codename),
+                  entries[0][1]).rstrip("/") + "/"
+    security = (mirror if "ubuntu-ports" in mirror
+                else "http://security.ubuntu.com/ubuntu/")
+    comps = " ".join(UBUNTU_COMPONENTS)
+    content = (
+        "# Записано ahrinodemaker: в источниках хостера не хватало "
+        f"{', '.join(missing)}.\n"
+        "Types: deb\n"
+        f"URIs: {mirror}\n"
+        f"Suites: {codename} {codename}-updates {codename}-backports\n"
+        f"Components: {comps}\n"
+        "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n"
+        "\n"
+        "Types: deb\n"
+        f"URIs: {security}\n"
+        f"Suites: {codename}-security\n"
+        f"Components: {comps}\n"
+        "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n"
+    )
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    # Прежние строки Ubuntu отключаем, иначе apt ругается на повторы. Копия —
+    # с суффиксом, который apt не читает (.save).
+    for path in sorted({p for p, *_ in entries}):
+        try:
+            shutil.copy2(path, f"{path}.ahrinode-{stamp}.save")
+            if path.endswith(".sources"):
+                os.remove(path)
+            else:
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    lines = f.read().splitlines()
+                with open(path, "w", encoding="utf-8") as f:
+                    for line in lines:
+                        bare = re.sub(r"\[[^\]]*\]", "", line.split("#", 1)[0]).split()
+                        if len(bare) >= 2 and bare[0] in ("deb", "deb-src") \
+                                and _is_ubuntu_uri(bare[1]):
+                            f.write(f"# Перенесено в {UBUNTU_SOURCES}: {line}\n")
+                        else:
+                            f.write(line + "\n")
+        except OSError as exc:
+            print(f"! Не удалось поправить {path}: {exc}", file=sys.stderr)
+            return
+    with open(UBUNTU_SOURCES, "w", encoding="utf-8") as f:
+        f.write(content)
+    print(f"→ В источниках пакетов не было {', '.join(missing)} — без них сервер "
+          "не получает обновлений безопасности, а часть пакетов не ставится. "
+          f"Записал стандартный {UBUNTU_SOURCES} (зеркало {mirror}), прежние "
+          f"строки — в копиях *.ahrinode-{stamp}.save.", file=sys.stderr)
+    _apt_quiet(["update"])
+
+
+ensure_ubuntu_sources()
+
+
 def _ensure_pip() -> None:
     try:
         import pip  # noqa: F401
@@ -212,6 +364,7 @@ def ensure(pkg: str, module: str | None = None, *, purpose: str = ""):
         [sys.executable, "-m", "pip", "install", "-q", pkg],
     ]
     last = None
+    apt_result = None
     for cmd in attempts:
         last = subprocess.run(cmd, env=env, text=True, capture_output=True)
         if last.returncode == 0:
@@ -220,7 +373,7 @@ def ensure(pkg: str, module: str | None = None, *, purpose: str = ""):
         # Запасной путь — системный пакет через apt (python3-rich и т.п.)
         apt_pkg = APT_PKG_OVERRIDES.get(
             pkg, "python3-" + module.split(".")[0].replace("_", "-"))
-        _apt_quiet(["install", "-y", apt_pkg])
+        apt_result = _apt_quiet(["install", "-y", apt_pkg])
 
     try:
         return importlib.import_module(module)
@@ -230,6 +383,11 @@ def ensure(pkg: str, module: str | None = None, *, purpose: str = ""):
         detail = ""
         if last is not None:
             detail = (last.stderr or "").strip() or (last.stdout or "").strip()
+        # Ответ apt важнее: «No module named pip» говорит лишь, что не встал и
+        # pip, а почему — видно только тут
+        if apt_result is not None and apt_result.returncode != 0:
+            apt_detail = (apt_result.stderr or apt_result.stdout or "").strip()
+            detail = (detail + chr(10) if detail else "") + f"apt: {apt_detail}"
         print(f"Не удалось установить модуль «{pkg}»:\n{detail or 'неизвестная ошибка'}",
               file=sys.stderr)
         sys.exit(1)
@@ -9744,7 +9902,7 @@ def main() -> None:
     if not reattach_tty():
         console.print(
             "[red]Нет доступа к терминалу для интерактивного выбора.[/red]\n"
-            "Запустите так: [bold]curl -fsSL <URL> | sudo python3[/bold] "
+            "Запустите так: [bold]curl -fsSL <URL> | python3[/bold] (не под root — через sudo) "
             "в обычной консоли сервера."
         )
         return
