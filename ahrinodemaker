@@ -2599,6 +2599,16 @@ def ask_compose_path() -> str | None:
     return _ask_compose_manual()
 
 
+def _node_services(services) -> list:
+    """Сервисы ноды в compose: точное имя remnanode → единственный сервис →
+    по подстроке."""
+    if "remnanode" in services:
+        return ["remnanode"]
+    if len(services) == 1:
+        return [next(iter(services))]
+    return [n for n in services if "remna" in str(n).lower()] or list(services)
+
+
 def patch_compose_volume(path: str, volume: str = REMNANODE_VOLUME) -> str:
     """Добавляет volume в нужный сервис, сохраняя форматирование и комментарии.
     Возвращает: 'added' | 'exists' | текст ошибки."""
@@ -2618,17 +2628,10 @@ def patch_compose_volume(path: str, volume: str = REMNANODE_VOLUME) -> str:
         return "в файле нет секции services"
 
     services = data["services"]
-    # Выбираем сервис: точное имя remnanode → единственный сервис → по подстроке
-    if "remnanode" in services:
-        names = ["remnanode"]
-    elif len(services) == 1:
-        names = [next(iter(services))]
-    else:
-        names = [n for n in services if "remna" in str(n).lower()] or list(services)
 
     changed = False
     already = False
-    for name in names:
+    for name in _node_services(services):
         svc = services.get(name)
         if svc is None:
             continue
@@ -2650,7 +2653,8 @@ def patch_compose_volume(path: str, volume: str = REMNANODE_VOLUME) -> str:
     import io
     buf = io.StringIO()
     yaml.dump(data, buf)
-    write_file(path, buf.getvalue())
+    # Права как были: в файле лежит SECRET_KEY, и 0600 не должен стать 0644
+    write_file(path, buf.getvalue(), mode=os.stat(path).st_mode & 0o777)
     return "added"
 
 
@@ -7238,6 +7242,619 @@ def menu_shaper() -> None:
                 remove_shaper()
 
 
+# ------------------------------------------------------------------ #
+# Память: подкачка и лимит памяти Xray
+# ------------------------------------------------------------------ #
+# Узел-ретранслятор на 4 ГБ (TimeWeb, 30.11.2026): через 20 минут после
+# запуска Xray занимал 2,6 ГБ, свободной памяти оставалось 280 МБ, подкачки
+# не было. Дальше в такой ситуации ядро убивает самый большой процесс, то
+# есть Xray, и связь рвётся у всех клиентов разом. Две страховки для
+# серверов, где памяти впритык:
+#   • файл подкачки: когда память кончается, сервер замедляется, а не теряет
+#     Xray. Пока памяти хватает, подкачка не используется (swappiness=10);
+#   • GOMEMLIMIT в окружении контейнера ноды: рантайм Go, на котором написан
+#     Xray, подходя к лимиту, чаще собирает мусор, а не растит кучу дальше.
+#     Лимит мягкий: процесс он не убивает и памяти не добавляет. Если её не
+#     хватает на живые соединения, помогает только сервер побольше.
+# Серверу с запасом памяти не нужно ни то ни другое, поэтому блок по
+# умолчанию выключен.
+MEM_SWAPFILE = "/swapfile"
+MEM_SYSCTL_PATH = "/etc/sysctl.d/60-ahri-swap.conf"
+MEM_SYSCTL_CONF = """# Подкачка здесь страховка от нехватки памяти, а не рабочая память: ядро
+# берётся за неё в последнюю очередь (ahrinodemaker, Tools → Память)
+vm.swappiness = 10
+"""
+MEM_FSTAB_MARKER = "# ahrinodemaker: файл подкачки (Tools → Память)"
+MEM_LIMIT_ENV = "GOMEMLIMIT"
+# Доля памяти сервера под лимит Xray. Остальное нужно ядру (буферы сокетов
+# у прокси заметные), Docker и прочим службам
+MEM_LIMIT_SHARE = 0.75
+MEM_LIMIT_MIN_MB = 256
+MEM_SWAP_MAX_GB = 4
+# Столько места на диске должно остаться после создания файла подкачки
+MEM_DISK_RESERVE_GB = 2
+# В образе remnawave/node ядро Xray запущено под именем rw-core
+XRAY_PROCESS_NAMES = ("rw-core", "xray")
+_FSTAB_SWAPFILE_RE = re.compile(rf"^\s*{re.escape(MEM_SWAPFILE)}\s+\S+\s+swap\b")
+
+
+def _meminfo_mb() -> dict[str, int]:
+    """Поля /proc/meminfo в МБ."""
+    fields: dict[str, int] = {}
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for line in f:
+                m = re.match(r"(\w+):\s+(\d+)\s+kB", line)
+                if m:
+                    fields[m.group(1)] = int(m.group(2)) // 1024
+    except OSError:
+        pass
+    return fields
+
+
+def active_swaps() -> list[tuple[str, int, int]]:
+    """Подключённая подкачка: (путь, размер в МБ, занято в МБ)."""
+    try:
+        with open("/proc/swaps", encoding="utf-8") as f:
+            lines = f.read().splitlines()[1:]
+    except OSError:
+        return []
+    rows: list[tuple[str, int, int]] = []
+    for line in lines:
+        parts = line.split()
+        if len(parts) >= 4 and parts[2].isdigit() and parts[3].isdigit():
+            rows.append((parts[0], int(parts[2]) // 1024, int(parts[3]) // 1024))
+    return rows
+
+
+def _fstab_lines() -> list[str]:
+    # Другие ошибки чтения идут наружу: по пустому списку fstab был бы
+    # переписан одной нашей строкой
+    try:
+        with open("/etc/fstab", encoding="utf-8", errors="replace") as f:
+            return f.read().splitlines()
+    except FileNotFoundError:
+        return []
+
+
+def _fstab_has_swapfile() -> bool:
+    return any(_FSTAB_SWAPFILE_RE.match(ln) for ln in _fstab_lines())
+
+
+def _fstab_add_swapfile() -> bool:
+    """Строка в fstab: без неё подкачка пропадёт при первой же перезагрузке."""
+    lines = _fstab_lines()
+    if any(_FSTAB_SWAPFILE_RE.match(ln) for ln in lines):
+        return False
+    lines += [MEM_FSTAB_MARKER, f"{MEM_SWAPFILE} none swap sw 0 0"]
+    write_file("/etc/fstab", "\n".join(lines) + "\n")
+    run(["systemctl", "daemon-reload"], check=False)
+    return True
+
+
+def _fstab_remove_swapfile() -> None:
+    lines = _fstab_lines()
+    kept = [ln for ln in lines
+            if ln.strip() != MEM_FSTAB_MARKER and not _FSTAB_SWAPFILE_RE.match(ln)]
+    if kept != lines:
+        write_file("/etc/fstab", "\n".join(kept) + "\n")
+        run(["systemctl", "daemon-reload"], check=False)
+
+
+def _own_swap_active() -> bool:
+    return any(path == MEM_SWAPFILE for path, _, _ in active_swaps())
+
+
+def _format_and_enable_swap() -> bool:
+    if probe(["mkswap", MEM_SWAPFILE]).returncode != 0:
+        return False
+    return probe(["swapon", MEM_SWAPFILE]).returncode == 0
+
+
+def create_swapfile(size_gb: int) -> None:
+    """Создаёт и подключает файл подкачки. При ошибке убирает его за собой."""
+    if os.path.exists(MEM_SWAPFILE):
+        # Файл остался от прежней настройки: подключаем его, а не затираем
+        if probe(["swapon", MEM_SWAPFILE]).returncode == 0:
+            return
+        raise RuntimeError(f"{MEM_SWAPFILE} уже существует, но как подкачка не "
+                           "подключается — разберитесь с ним вручную")
+    fstype = probe(["findmnt", "-n", "-o", "FSTYPE", "/"]).stdout.strip()
+    if fstype == "zfs":
+        raise RuntimeError("корень на ZFS — файл подкачки там не работает")
+    free_gb = shutil.disk_usage("/").free / 1024 ** 3
+    if free_gb < size_gb + MEM_DISK_RESERVE_GB:
+        raise RuntimeError(f"на диске свободно {free_gb:.1f} ГБ — для подкачки "
+                           f"{size_gb} ГБ нужно ещё {MEM_DISK_RESERVE_GB} ГБ запаса")
+    # 0600 с самого начала: в подкачку попадает память процессов
+    os.close(os.open(MEM_SWAPFILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    try:
+        ok = False
+        if fstype == "btrfs":
+            # Подкачке на btrfs нужен файл без copy-on-write, а флаг ставится
+            # только пока файл пуст
+            run(["chattr", "+C", MEM_SWAPFILE], check=False)
+        elif probe(["fallocate", "-l", f"{size_gb}G", MEM_SWAPFILE]).returncode == 0:
+            ok = _format_and_enable_swap()
+        if not ok:
+            # fallocate умеют не все файловые системы, а файл с «дырами»
+            # swapon не принимает: пишем нули
+            console.print(f"[dim]Заполняю {MEM_SWAPFILE} ({size_gb} ГБ) — это "
+                          "до минуты…[/dim]")
+            run(["dd", "if=/dev/zero", f"of={MEM_SWAPFILE}", "bs=1M",
+                 f"count={size_gb * 1024}", "status=none"])
+            ok = _format_and_enable_swap()
+        if not ok:
+            raise RuntimeError("система не приняла файл подкачки (в контейнерах "
+                               "LXC и OpenVZ подкачкой управляет хост)")
+    except BaseException:
+        probe(["swapoff", MEM_SWAPFILE])
+        if os.path.exists(MEM_SWAPFILE):
+            os.unlink(MEM_SWAPFILE)
+        raise
+
+
+def ensure_swap(size_gb: int) -> None:
+    swaps = active_swaps()
+    if swaps:
+        listed = ", ".join(f"{path} {size} МБ" for path, size, _ in swaps)
+        console.print(f"[green]✓ Подкачка уже есть ({listed}) — новую не "
+                      "создаю[/green]")
+        return
+    create_swapfile(size_gb)
+    size = next((s for path, s, _ in active_swaps() if path == MEM_SWAPFILE), 0)
+    console.print(f"[green]✓ Файл подкачки {MEM_SWAPFILE} подключён: "
+                  f"{size} МБ[/green]")
+
+
+def _persist_own_swap() -> None:
+    """Наш файл подкачки переживает перезагрузку, и ядро не спешит им
+    пользоваться."""
+    if not _own_swap_active():
+        return
+    if _fstab_add_swapfile():
+        console.print(f"[green]✓ {MEM_SWAPFILE} добавлен в /etc/fstab[/green]")
+    write_file(MEM_SYSCTL_PATH, MEM_SYSCTL_CONF, backup=False)
+    run(["sysctl", "-q", "-p", MEM_SYSCTL_PATH], check=False)
+
+
+def remove_swapfile() -> None:
+    used = next((u for path, _, u in active_swaps() if path == MEM_SWAPFILE), 0)
+    available = _meminfo_mb().get("MemAvailable", 0)
+    if used and used + 200 > available:
+        raise RuntimeError(f"в подкачке занято {used} МБ, а свободной памяти "
+                           f"{available} МБ — выгрузить её некуда")
+    if _own_swap_active():
+        run(["swapoff", MEM_SWAPFILE], check=False)
+        if _own_swap_active():
+            raise RuntimeError(f"swapoff {MEM_SWAPFILE} не сработал — файл оставлен")
+    _fstab_remove_swapfile()
+    for path in (MEM_SWAPFILE, MEM_SYSCTL_PATH):
+        if os.path.exists(path):
+            os.unlink(path)
+    console.print("[green]✓ Файл подкачки убран[/green]")
+
+
+def _compose_env_value(path: str, key: str) -> str | None:
+    """Значение переменной окружения из compose без YAML-парсера: понимает и
+    «- KEY=значение», и «KEY: значение». Нужен для показа состояния — ставить
+    ради него ruamel.yaml незачем."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return None
+    k = re.escape(key)
+    m = re.search(rf"(?m)^\s*(?:-\s*['\"]?{k}=|{k}:\s*['\"]?)([^'\"\s#]+)", text)
+    return m.group(1) if m else None
+
+
+def _gomemlimit_mb(text: str | None) -> int | None:
+    """Значение GOMEMLIMIT («2900MiB», «3GiB», число байт) в МБ."""
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(B|KiB|MiB|GiB|TiB)?\s*", text or "")
+    if not m:
+        return None
+    scale = {None: 1 / 1024 ** 2, "B": 1 / 1024 ** 2, "KiB": 1 / 1024,
+             "MiB": 1, "GiB": 1024, "TiB": 1024 ** 2}[m.group(2)]
+    return round(float(m.group(1)) * scale)
+
+
+def patch_compose_env(path: str, key: str, value: str | None) -> str:
+    """Ставит (value) или убирает (None) переменную окружения сервиса ноды.
+    Возвращает: 'added' | 'changed' | 'exists' | 'removed' | 'absent' | текст
+    ошибки."""
+    ensure("ruamel.yaml", "ruamel.yaml")
+    from ruamel.yaml import YAML
+    from ruamel.yaml.comments import CommentedSeq
+
+    yaml = YAML()
+    yaml.preserve_quotes = True
+    yaml.indent(mapping=2, sequence=4, offset=2)
+    # SECRET_KEY — строка в пару тысяч символов: переносить её нельзя
+    yaml.width = 1 << 20
+
+    with open(path, encoding="utf-8") as f:
+        data = yaml.load(f)
+    if not data or "services" not in data or not data["services"]:
+        return "в файле нет секции services"
+    services = data["services"]
+    wanted = None if value is None else f"{key}={value}"
+
+    results: set[str] = set()
+    for name in _node_services(services):
+        svc = services.get(name)
+        if svc is None:
+            continue
+        env = svc.get("environment")
+        if env is None:
+            if value is None:
+                results.add("absent")
+                continue
+            env = CommentedSeq()
+            svc["environment"] = env
+        if isinstance(env, dict):
+            if value is None:
+                results.add("removed" if env.pop(key, None) is not None
+                            else "absent")
+            elif key not in env:
+                env[key] = value
+                results.add("added")
+            elif str(env[key]) == value:
+                results.add("exists")
+            else:
+                env[key] = value
+                results.add("changed")
+            continue
+        found = [i for i, item in enumerate(env)
+                 if str(item).split("=", 1)[0].strip() == key]
+        if value is None:
+            for i in reversed(found):
+                del env[i]
+            results.add("removed" if found else "absent")
+        elif not found:
+            env.append(wanted)
+            results.add("added")
+        elif len(found) == 1 and str(env[found[0]]) == wanted:
+            results.add("exists")
+        else:
+            env[found[0]] = wanted
+            for i in reversed(found[1:]):
+                del env[i]
+            results.add("changed")
+
+    if not results:
+        return "сервис ноды не найден"
+    outcome = next((r for r in ("changed", "added", "removed") if r in results),
+                   None)
+    if outcome is None:
+        return "exists" if "exists" in results else "absent"
+
+    import io
+    buf = io.StringIO()
+    yaml.dump(data, buf)
+    # Права как были: в файле лежит SECRET_KEY, и 0600 не должен стать 0644
+    write_file(path, buf.getvalue(), mode=os.stat(path).st_mode & 0o777)
+    return outcome
+
+
+def _xray_pid() -> int | None:
+    for name in XRAY_PROCESS_NAMES:
+        pids = probe(["pgrep", "-x", name]).stdout.split()
+        if pids and pids[0].isdigit():
+            return int(pids[0])
+    return None
+
+
+def _proc_env_value(pid: int, key: str) -> str | None:
+    """Одна переменная окружения работающего процесса. Всё окружение наружу
+    не отдаём: рядом с лимитом там лежат ключи ноды."""
+    prefix = key.encode() + b"="
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            for item in f.read().split(b"\0"):
+                if item.startswith(prefix):
+                    return item[len(prefix):].decode("utf-8", "replace")
+    except OSError:
+        pass
+    return None
+
+
+def _proc_rss_mb(pid: int) -> int | None:
+    try:
+        with open(f"/proc/{pid}/status", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) // 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+class MemGuardState(NamedTuple):
+    ram: int                  # всего памяти, МБ
+    available: int            # доступно сейчас, МБ
+    swaps: list               # (путь, размер МБ, занято МБ)
+    swap_in_fstab: bool       # наш файл подкачки переживёт перезагрузку
+    compose: str | None       # compose ноды
+    limit: int | None         # лимит из compose, МБ
+    xray_pid: int | None
+    live_limit: int | None    # лимит, с которым Xray работает сейчас, МБ
+    xray_rss: int | None      # сколько Xray занимает сейчас, МБ
+
+
+def memguard_state() -> MemGuardState:
+    info = _meminfo_mb()
+    try:
+        found = find_compose_candidates()
+    except Exception:
+        found = []
+    compose = found[0] if found else None
+    pid = _xray_pid()
+    try:
+        in_fstab = _fstab_has_swapfile()
+    except OSError:
+        in_fstab = False
+    return MemGuardState(
+        ram=info.get("MemTotal", 0),
+        available=info.get("MemAvailable", 0),
+        swaps=active_swaps(),
+        swap_in_fstab=in_fstab,
+        compose=compose,
+        limit=(_gomemlimit_mb(_compose_env_value(compose, MEM_LIMIT_ENV))
+               if compose else None),
+        xray_pid=pid,
+        live_limit=(_gomemlimit_mb(_proc_env_value(pid, MEM_LIMIT_ENV))
+                    if pid else None),
+        xray_rss=_proc_rss_mb(pid) if pid else None,
+    )
+
+
+def memguard_defaults() -> tuple[int, int]:
+    """(подкачка в ГБ, лимит Xray в МБ) от объёма памяти: подкачка с размер
+    памяти, но не больше MEM_SWAP_MAX_GB; лимит — MEM_LIMIT_SHARE памяти."""
+    ram = _mem_total_mb() or 1024
+    swap_gb = min(MEM_SWAP_MAX_GB, max(1, -(-ram // 1024)))
+    limit_mb = max(MEM_LIMIT_MIN_MB, int(ram * MEM_LIMIT_SHARE) // 100 * 100)
+    return swap_gb, limit_mb
+
+
+def memguard_status_line() -> str | None:
+    """Строка для шапки; None — ни нашей подкачки, ни лимита нет."""
+    st = memguard_state()
+    own = [s for s in st.swaps if s[0] == MEM_SWAPFILE]
+    if not own and st.limit is None:
+        return None
+    parts = []
+    if own:
+        parts.append(f"подкачка {own[0][1]} МБ"
+                     + (f" (занято {own[0][2]})" if own[0][2] else ""))
+    if st.limit is not None:
+        parts.append(f"лимит Xray {st.limit} МБ")
+    line = "Память: " + ", ".join(parts)
+    if st.limit is not None and st.xray_pid and st.live_limit != st.limit:
+        return (f"[yellow]{line} — но Xray работает без этого лимита: "
+                "Tools → Память[/yellow]")
+    if own and own[0][2] >= 64:
+        return (f"[yellow]{line} — подкачка в ходу, памяти серверу не "
+                "хватает[/yellow]")
+    return f"[dim]{line}[/dim]"
+
+
+def ask_memguard_params() -> tuple[int, int] | None:
+    """Размер подкачки и лимит. None — отмена, или обе части отключены."""
+    st = memguard_state()
+    default_swap, default_limit = memguard_defaults()
+
+    def number(low: int, high: int, hint: str):
+        def valid(text: str):
+            t = (text or "").strip()
+            if not t.isdigit():
+                return "Целое число"
+            if int(t) != 0 and not low <= int(t) <= high:
+                return hint
+            return True
+        return valid
+
+    swap_gb = 0
+    if st.swaps:
+        console.print("[dim]Подкачка на сервере уже есть — новую не "
+                      "создаю.[/dim]")
+    else:
+        answer = questionary.text(
+            "Файл подкачки, ГБ (0 — не создавать):",
+            default=str(default_swap),
+            validate=number(1, 64, "От 1 до 64 ГБ, или 0"),
+            style=CUSTOM_STYLE).ask()
+        if answer is None:
+            return None
+        swap_gb = int(answer.strip())
+
+    top = max(MEM_LIMIT_MIN_MB, st.ram - 1) if st.ram else 1 << 20
+    answer = questionary.text(
+        f"Лимит памяти Xray, МБ (всего на сервере {st.ram or '?'} МБ; "
+        "0 — не ставить):",
+        default=str(st.limit or default_limit),
+        validate=number(MEM_LIMIT_MIN_MB, top,
+                        f"От {MEM_LIMIT_MIN_MB} до {top} МБ, или 0"),
+        style=CUSTOM_STYLE).ask()
+    if answer is None:
+        return None
+    limit_mb = int(answer.strip())
+    if not swap_gb and not limit_mb:
+        return None
+    return swap_gb, limit_mb
+
+
+def _wait_xray_limit(limit_mb: int | None, timeout: int = 60) -> bool | None:
+    """Работает ли Xray с нужным лимитом. None — за это время Xray не
+    появился: ядро запускает панель, когда подключится к ноде."""
+    deadline = time.monotonic() + timeout
+    seen = False
+    while time.monotonic() < deadline:
+        pid = _xray_pid()
+        if pid:
+            seen = True
+            if _gomemlimit_mb(_proc_env_value(pid, MEM_LIMIT_ENV)) == limit_mb:
+                return True
+        time.sleep(2)
+    return False if seen else None
+
+
+def set_xray_memory_limit(limit_mb: int | None,
+                          compose_path: str | None = None) -> None:
+    """Ставит (МБ) или снимает (None) GOMEMLIMIT контейнеру ноды."""
+    if not compose_path:
+        found = find_compose_candidates()
+        compose_path = found[0] if found else None
+    if not compose_path:
+        console.print("[yellow]Нода на сервере не найдена — лимит памяти Xray "
+                      "ставить некуда.[/yellow]")
+        return
+    ram = _mem_total_mb()
+    if limit_mb is not None:
+        if limit_mb < MEM_LIMIT_MIN_MB:
+            raise RuntimeError(f"с лимитом меньше {MEM_LIMIT_MIN_MB} МБ Xray "
+                               "работать не сможет")
+        if ram and limit_mb >= ram:
+            raise RuntimeError(f"лимит {limit_mb} МБ не меньше всей памяти "
+                               f"сервера ({ram} МБ) — он ничего не ограничит")
+    result = patch_compose_env(compose_path, MEM_LIMIT_ENV,
+                               None if limit_mb is None else f"{limit_mb}MiB")
+    if result not in ("added", "changed", "exists", "removed", "absent"):
+        raise RuntimeError(f"не удалось обновить {compose_path}: {result}")
+    what = (f"Лимит памяти Xray {limit_mb} МБ" if limit_mb is not None
+            else "Лимит памяти Xray снят")
+    pid = _xray_pid()
+    live = _gomemlimit_mb(_proc_env_value(pid, MEM_LIMIT_ENV)) if pid else None
+    if result in ("exists", "absent") and (pid is None or live == limit_mb):
+        console.print(f"[green]✓ {what} — уже так[/green]"
+                      + ("" if pid else " [dim](Xray сейчас не запущен)[/dim]"))
+        return
+    base = compose_base(compose_path)
+    if base is None:
+        raise RuntimeError("docker compose не найден — контейнер ноды не "
+                           f"пересоздан, правка осталась в {compose_path}")
+    # Окружение контейнер получает только при создании: перезапуска мало
+    console.print("[cyan]Пересоздаю контейнер ноды: клиенты переподключатся, "
+                  "обычно за 10–15 секунд…[/cyan]")
+    run(base + ["up", "-d", "--remove-orphans"])
+    reached = _wait_xray_limit(limit_mb)
+    if reached:
+        console.print(f"[green]✓ {what}"
+                      + (" — Xray работает с ним" if limit_mb is not None else "")
+                      + "[/green]")
+    elif reached is None:
+        console.print(f"[yellow]{what}: контейнер пересоздан, но Xray за минуту "
+                      "не запустился — ядро поднимает панель, когда подключится "
+                      "к ноде. Проверьте позже: Tools → Память[/yellow]")
+    else:
+        raise RuntimeError("контейнер пересоздан, а Xray работает с другим "
+                           "лимитом — образ ноды не передаёт окружение ядру")
+
+
+def block_memguard(params: tuple[int, int] | None = None,
+                   compose_path: str | None = None) -> None:
+    """Подкачка и лимит памяти Xray.
+
+    params — (подкачка в ГБ, лимит в МБ); 0 — эту часть не трогать. None —
+    значения по умолчанию от объёма памяти (вызов импортом, без TTY).
+    """
+    step("Память: подкачка и лимит памяти Xray")
+    swap_gb, limit_mb = params if params is not None else memguard_defaults()
+    console.print(f"[dim]Память сервера: {_mem_total_mb() or '?'} МБ[/dim]")
+    if swap_gb:
+        ensure_swap(swap_gb)
+    _persist_own_swap()
+    if limit_mb:
+        set_xray_memory_limit(limit_mb, compose_path)
+
+
+def _print_memguard_state(st: MemGuardState) -> None:
+    console.print(f"[bold]Память:[/bold] всего {st.ram or '?'} МБ, свободно "
+                  f"{st.available} МБ")
+    if st.swaps:
+        for path, size, used in st.swaps:
+            note = ""
+            if path == MEM_SWAPFILE and not st.swap_in_fstab:
+                note = (" [yellow](нет в fstab — пропадёт после "
+                        "перезагрузки)[/yellow]")
+            console.print(f"[bold]Подкачка:[/bold] {path}, {size} МБ, занято "
+                          f"{used} МБ{note}")
+        if sum(used for _, _, used in st.swaps) >= 64:
+            console.print("[yellow]Подкачка в ходу: памяти серверу не хватает. "
+                          "Это страховка от падения, а не замена памяти — "
+                          "нужен сервер побольше.[/yellow]")
+    else:
+        console.print("[bold]Подкачка:[/bold] нет — когда память кончится, ядро "
+                      "убьёт Xray")
+    if st.xray_pid:
+        console.print(f"[bold]Xray:[/bold] занимает {st.xray_rss or '?'} МБ")
+    else:
+        console.print("[bold]Xray:[/bold] не запущен")
+    if st.limit is None:
+        console.print("[bold]Лимит памяти Xray:[/bold] нет"
+                      + (f" [yellow](а Xray работает с лимитом {st.live_limit} "
+                         "МБ — он задан не в compose ноды)[/yellow]"
+                         if st.live_limit is not None else ""))
+    elif not st.xray_pid or st.live_limit == st.limit:
+        console.print(f"[bold]Лимит памяти Xray:[/bold] [green]{st.limit} "
+                      "МБ[/green]" + (" — действует" if st.xray_pid else ""))
+    else:
+        console.print(f"[bold]Лимит памяти Xray:[/bold] [yellow]в compose "
+                      f"{st.limit} МБ, а Xray работает "
+                      + (f"с {st.live_limit} МБ" if st.live_limit is not None
+                         else "без лимита")
+                      + " — примените заново[/yellow]")
+
+
+def menu_memguard() -> None:
+    step("Память: подкачка и лимит памяти Xray")
+    console.print("[dim]Для серверов, где памяти впритык. Подкачка не даёт "
+                  "ядру убить Xray, когда память кончилась: сервер замедлится, "
+                  "но связь у клиентов останется. Лимит заставляет Xray чаще "
+                  "освобождать память, когда он к нему подходит. Памяти это не "
+                  "добавляет: если подкачка занята постоянно, нужен сервер "
+                  "побольше.[/dim]")
+    while True:
+        console.print()
+        st = memguard_state()
+        _print_memguard_state(st)
+        choices = [questionary.Choice("Включить или изменить", value="set")]
+        if st.limit is not None:
+            choices.append(questionary.Choice("Снять лимит памяти Xray",
+                                              value="unlimit"))
+        if os.path.exists(MEM_SWAPFILE):
+            choices.append(questionary.Choice("Убрать файл подкачки",
+                                              value="unswap"))
+        choices.append(questionary.Choice("← Назад", value="back"))
+        choice = questionary.select("Действие:", choices=choices,
+                                    style=CUSTOM_STYLE).ask()
+        if choice in (None, "back"):
+            return
+        if choice == "set":
+            params = ask_memguard_params()
+            if params is None:
+                continue
+            restart = bool(params[1]) and st.compose and (
+                params[1] != st.limit
+                or (st.xray_pid is not None and st.live_limit != params[1]))
+            if restart and not questionary.confirm(
+                    "Чтобы лимит применился, контейнер ноды пересоздастся: "
+                    "клиенты переподключатся. Продолжить?",
+                    default=True, style=CUSTOM_STYLE).ask():
+                continue
+            block_memguard(params)
+        elif choice == "unlimit":
+            if questionary.confirm(
+                    "Снять лимит? Контейнер ноды пересоздастся, клиенты "
+                    "переподключатся.", default=False, style=CUSTOM_STYLE).ask():
+                set_xray_memory_limit(None)
+        elif choice == "unswap":
+            if questionary.confirm(f"Убрать {MEM_SWAPFILE}?", default=False,
+                                   style=CUSTOM_STYLE).ask():
+                remove_swapfile()
+
+
 def block_system_upgrade() -> None:
     step("Обновление системы (apt update && apt upgrade)")
     apt_update()
@@ -7665,6 +8282,7 @@ BLOCKS = [
     ("network", "Сеть: conntrack + sysctl (BBR, буферы по RAM) + RPS по ядрам", block_network),
     ("remnanode_logs", "Логи remnanode: ротация с часовым таймером, кап журнала, volume", block_remnanode_logs),
     ("node_update", "Обновление remnanode (docker compose pull + пересоздание)", block_node_update),
+    ("memguard", "Память: подкачка + лимит памяти Xray (для серверов, где её впритык)", block_memguard),
     ("hysteria", "Hysteria2 (QUIC): сертификаты в /dev/shm + 443/udp + автообновление", block_hysteria),
     ("grpc", "VLESS gRPC + Reality: второй транспорт на отдельном порту", block_grpc),
     ("selfsteal", "Self-steal: сайт-маскировка на самой ноде + Reality", block_selfsteal),
@@ -7691,7 +8309,10 @@ INSTALLS_PACKAGES = {"packages", "node_install", "fail2ban", "ufw",
 # Блоки, которые по умолчанию идут БЕЗ галочки, даже если ещё не настроены.
 # Hysteria2 — дополнительный транспорт: он нужен не всем, требует сертификата
 # и ручной настройки inbound'а в панели, поэтому включается осознанно.
-DEFAULT_OFF = {"hysteria", "grpc", "selfsteal", "warp", "psiphon", "shaper"}
+# memguard — подкачка и лимит памяти Xray: серверу с запасом памяти они не
+# нужны, а новый лимит ещё и пересоздаёт контейнер ноды.
+DEFAULT_OFF = {"hysteria", "grpc", "selfsteal", "warp", "psiphon", "shaper",
+               "memguard"}
 
 # Блоки, у которых при уже выполненной установке пункт меняет смысл на
 # противоположный: ставить нечего, а снять — единственное, что осталось.
@@ -7811,6 +8432,13 @@ def _detect_shaper() -> bool:
     return st.live is not None and st.enabled
 
 
+def _detect_memguard() -> bool:
+    """Подкачка есть, лимит стоит в compose, и Xray работает именно с ним."""
+    st = memguard_state()
+    return (bool(st.swaps) and st.limit is not None
+            and (st.xray_pid is None or st.live_limit == st.limit))
+
+
 def _detect_bootorder() -> bool:
     """Хук стоит и актуален — или не нужен: первой в прошивке стоит не сеть."""
     if bootorder_hook_installed():
@@ -7836,6 +8464,7 @@ DETECTORS = {
     "psiphon":        _detect_psiphon,
     "torrent":        _detect_torrent,
     "shaper":         _detect_shaper,
+    "memguard":       _detect_memguard,
 }
 
 
@@ -7999,6 +8628,13 @@ def menu_remnawave_node() -> None:
     console.print("[bold]Лимит скорости порта:[/bold] "
                   + (f"{shaper_now.live} Мбит/с в каждую сторону"
                      if shaper_now.live is not None else "нет"))
+    mem_now = memguard_state()
+    console.print(f"[bold]Память:[/bold] {mem_now.ram or '?'} МБ, свободно "
+                  f"{mem_now.available} МБ; подкачка "
+                  + (f"{sum(s[1] for s in mem_now.swaps)} МБ" if mem_now.swaps
+                     else "нет")
+                  + "; лимит Xray "
+                  + (f"{mem_now.limit} МБ" if mem_now.limit is not None else "нет"))
 
     # Раньше здесь опрашивался реестр образов, чтобы узнать, вышла ли новая
     # версия ноды. Это добавляло несколько секунд ожидания при каждом входе в
@@ -8122,6 +8758,12 @@ def menu_remnawave_node() -> None:
         if shaper_rate is None:
             selected = [k for k in selected if k != "shaper"]
 
+    memguard_params: tuple[int, int] | None = None
+    if "memguard" in selected:
+        memguard_params = ask_memguard_params()
+        if memguard_params is None:
+            selected = [k for k in selected if k != "memguard"]
+
     # 5. Расписание перезагрузки — только если выбран блок cron
     reboot_schedule = "daily"
     if "time_cron" in selected:
@@ -8172,6 +8814,14 @@ def menu_remnawave_node() -> None:
     if "shaper" in selected:
         console.print(f"[bold]Лимит скорости порта:[/bold] {shaper_rate} Мбит/с "
                       "в каждую сторону")
+    if "memguard" in selected and memguard_params:
+        parts = []
+        if memguard_params[0]:
+            parts.append(f"файл подкачки {memguard_params[0]} ГБ")
+        if memguard_params[1]:
+            parts.append(f"лимит Xray {memguard_params[1]} МБ (если он новый, "
+                         "контейнер ноды пересоздастся)")
+        console.print("[bold]Память:[/bold] " + "; ".join(parts))
     if "network" in selected:
         console.print("[bold]IPv6:[/bold] "
                       + dict(IPV6_MODES)[ipv6_mode].lower())
@@ -8255,6 +8905,8 @@ def menu_remnawave_node() -> None:
                 func(reboot_schedule)
             elif key == "shaper":
                 func(shaper_rate)
+            elif key == "memguard":
+                func(memguard_params)
             else:
                 func()
         except BLOCK_ERRORS as exc:
@@ -9628,6 +10280,7 @@ def menu_tools() -> None:
             questionary.Choice("Ядро: версия, уязвимости, обновление",
                                value="kernel"),
             questionary.Choice("Ограничение скорости порта", value="shaper"),
+            questionary.Choice("Память: подкачка и лимит Xray", value="memguard"),
             questionary.Choice("SOCKS5-прокси Dante", value="dante"),
             questionary.Choice("Проверить обновления сторонних скриптов",
                                value="vendor_updates"),
@@ -9650,6 +10303,11 @@ def menu_tools() -> None:
         elif choice == "shaper":
             try:
                 menu_shaper()
+            except (subprocess.CalledProcessError, OSError, RuntimeError) as exc:
+                console.print(f"[red]✗ Ошибка: {exc}[/red]")
+        elif choice == "memguard":
+            try:
+                menu_memguard()
             except (subprocess.CalledProcessError, OSError, RuntimeError) as exc:
                 console.print(f"[red]✗ Ошибка: {exc}[/red]")
         elif choice == "backup_restore":
@@ -9932,6 +10590,10 @@ def main() -> None:
     shaper_line = shaper_status_line()
     if shaper_line:
         console.print(shaper_line)
+    # Память — тоже локально: /proc, fstab и compose ноды
+    memguard_line = memguard_status_line()
+    if memguard_line:
+        console.print(memguard_line)
 
     # Команды ставим сами: спрашивать про это нечего, а без них скрипт после
     # запуска через curl не остаётся на сервере вовсе. Сбой не повод прерывать
