@@ -5733,10 +5733,25 @@ check_google() {
   # Gemini: например, австрийский адрес Psiphon Google счёл иранским (en-IR),
   # и Gemini отвечал 403. Поэтому проверяем и сам Gemini: на его странице
   # есть флаг "ARR9x" — true значит «в вашей стране недоступно».
-  local gflag
-  gflag=$(curl -s -4 -x "socks5h://$HOST:$PORT" --max-time 40 -A "$UA" -H 'Accept-Language: en-US,en;q=0.9' https://gemini.google.com/app 2>/dev/null | grep -oE '"ARR9x":(true|false)' | head -n1)
+  local gpage gflag gcountry
+  gpage=$(curl -s -4 -x "socks5h://$HOST:$PORT" --max-time 40 -A "$UA" -H 'Accept-Language: en-US,en;q=0.9' https://gemini.google.com/app 2>/dev/null)
+  gflag=$(grep -oE '"ARR9x":(true|false)' <<<"$gpage" | head -n1)
   if [ "$gflag" != '"ARR9x":false' ]; then
     LAST_LOCALE="$LAST_LOCALE; Gemini: ${gflag:-нет ответа}"
+    return 1
+  fi
+
+  # Флагу тоже верить нельзя: у нидерландского выхода ARR9x был false, а
+  # пользователям со входом в аккаунт Gemini показывал заглушку. Страну, в
+  # которой Gemini видит пользователя, страница пишет в поле vXmutd, вид
+  # %.@."IE",... — ZZ там значит «страна не определена», и такой выход тоже
+  # брак, как и страна из BAD_REGIONS. Поля нет — Google поменял разметку:
+  # тогда судим по флагу, как раньше, чтобы не перебирать страны впустую.
+  # Регулярка без обратной косой: перед кодом страны в странице стоят
+  # экранированные кавычки, их съедает [^A-Za-z]*
+  gcountry=$(grep -oE '"vXmutd":"%[.]@[.][^A-Za-z]*[A-Z]{2}' <<<"$gpage" | head -n1 | grep -oE '[A-Z]{2}$')
+  if [ -n "$gcountry" ] && grep -qE "^(ZZ|$BAD_REGIONS)$" <<<"$gcountry"; then
+    LAST_LOCALE="$LAST_LOCALE; Gemini видит страну $gcountry"
     return 1
   fi
 
