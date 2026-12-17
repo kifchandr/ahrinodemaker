@@ -5770,6 +5770,12 @@ check_google() {
   rm -f "$jar"
   if grep -q 'rc_' <<<"$chat"; then
     :
+  elif grep -qiE 'google[.]com/sorry|unusual traffic' <<<"$chat"; then
+    # Google отправил на капчу google.com/sorry («необычный трафик»): страница
+    # открывается, ARR9x=false, но на вопрос Gemini не отвечает. Так 17.12.2026
+    # вели себя французские выходы Psiphon — брак, как и 1060.
+    LAST_LOCALE="$LAST_LOCALE; Google требует капчу (google.com/sorry) — Gemini не ответит"
+    return 1
   elif grep -q '1060' <<<"$chat"; then
     LAST_LOCALE="$LAST_LOCALE; Gemini отвечает 1060 — недоступен в регионе"
     return 1
