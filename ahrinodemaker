@@ -2673,19 +2673,62 @@ def recreate_node(compose_path: str) -> None:
 # файл открытым, и обычное переименование оставило бы его писать в уже
 # отротированный inode — новые записи уходили бы «в никуда».
 NODE_LOGROTATE_PATH = "/etc/logrotate.d/remnanode"
-NODE_LOGROTATE_CONF = """/var/log/remnanode/*.log {
+# Сколько хранить: 14 дней (maxage), а не 14 файлов. При часовой проверке
+# размера за сутки получается несколько файлов, и «rotate 14» оставил бы от
+# истории пару дней. rotate здесь — только страховка для маленького диска.
+NODE_LOG_DAYS = 14
+NODE_LOG_MAX_FILES = 14 * 24
+
+
+def node_logrotate_conf() -> str:
+    """Станса logrotate для логов ноды.
+
+    dateformat со временем обязателен: с одним dateext имя содержит только
+    дату, и вторая ротация за день падает — «destination … already exists,
+    skipping rotation», то есть кап maxsize срабатывал раз в сутки."""
+    try:
+        # Файл в 300 МБ сжимается примерно до 45 МБ; отдаём логам до 15% диска
+        disk = shutil.disk_usage("/var/log").total
+        files = int(disk * 0.15 / (45 * 1024 * 1024))
+    except OSError:
+        files = 0
+    files = max(14, min(files, NODE_LOG_MAX_FILES))
+    return f"""/var/log/remnanode/*.log {{
     su root root
     daily
-    rotate 14
+    rotate {files}
+    maxage {NODE_LOG_DAYS}
     maxsize 300M
     missingok
     notifempty
     compress
     delaycompress
     dateext
+    dateformat -%Y%m%d-%H%M
     copytruncate
-}
+}}
 """
+
+
+def rename_old_node_logs() -> int:
+    """Дописывает время к именам вида access.log-20261224[.gz].
+
+    logrotate ищет старые файлы по шаблону из dateformat, и файлы с прежними
+    именами он бы больше не видел — не сжимал и не удалял никогда."""
+    renamed = 0
+    try:
+        names = os.listdir(NODE_LOG_DIR)
+    except OSError:
+        return 0
+    for name in names:
+        m = re.fullmatch(r"(.+\.log-\d{8})(\.gz)?", name)
+        if not m:
+            continue
+        new = os.path.join(NODE_LOG_DIR, f"{m.group(1)}-0000{m.group(2) or ''}")
+        if not os.path.exists(new):
+            os.rename(os.path.join(NODE_LOG_DIR, name), new)
+            renamed += 1
+    return renamed
 
 
 
@@ -2739,8 +2782,13 @@ def write_logrotate_config() -> None:
     # На минимальных образах logrotate не установлен, и станса лежала бы
     # мёртвым грузом: файл есть, ротации нет.
     ensure_tools("logrotate")
-    write_file(NODE_LOGROTATE_PATH, NODE_LOGROTATE_CONF)
-    console.print(f"[green]✓ Ротация логов настроена: {NODE_LOGROTATE_PATH}[/green]")
+    # Копию рядом не оставляем: logrotate читает каждый файл в logrotate.d, и
+    # вторая станса на те же логи — это ошибка «duplicate log entry»
+    write_file(NODE_LOGROTATE_PATH, node_logrotate_conf(), backup=False)
+    renamed = rename_old_node_logs()
+    console.print(f"[green]✓ Ротация логов настроена: {NODE_LOGROTATE_PATH}[/green]"
+                  + (f" [dim](переименовано старых файлов: {renamed})[/dim]"
+                     if renamed else ""))
 
     write_file(LOGROTATE_SERVICE_PATH, LOGROTATE_SERVICE)
     write_file(LOGROTATE_TIMER_PATH, LOGROTATE_TIMER)
@@ -8420,8 +8468,13 @@ def _detect_time_cron() -> bool:
 
 
 def _detect_remnanode_logs() -> bool:
-    return (os.path.isfile("/etc/logrotate.d/remnanode")
-            and os.path.isdir("/var/log/remnanode"))
+    # Станса без dateformat — прежняя: ротирует не чаще раза в сутки
+    try:
+        with open(NODE_LOGROTATE_PATH, encoding="utf-8") as f:
+            current = "dateformat" in f.read()
+    except OSError:
+        return False
+    return current and os.path.isdir(NODE_LOG_DIR)
 
 
 def _detect_hysteria() -> bool:
