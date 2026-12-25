@@ -5169,6 +5169,10 @@ class PsiphonTunnel(NamedTuple):
         return f"{self.dir}/watchdog.countries"
 
     @property
+    def last_resort(self) -> str:
+        return f"{self.dir}/watchdog.last-resort"
+
+    @property
     def tune(self) -> str:
         return f"{self.dir}/tune-config.py"
 
@@ -5262,6 +5266,13 @@ PSIPHON_REGIONS = [
 # стоят между ними по алфавиту.
 PSIPHON_PREFERRED = ["FR", "NL", "GB", "CH", "IE", "DE", "AT", "FI", "US"]
 PSIPHON_LAST = ["SE", "PL"]
+
+# Задания Gemini (Tasks, Agent) Google не даёт в ЕЭЗ, Великобритании и
+# Швейцарии, хотя сам Gemini там отвечает. Поэтому сторож держит туннель в
+# странах из этого списка, а остальные включает, только когда он закончился.
+# Проверено 25.12.2026 с нод в Германии и Великобритании: Gemini ответил через
+# 6 из 7 адресов США, 2 из 4 канадских и через все адреса SG, IN, JP и AU.
+PSIPHON_TASKS = ["US", "CA", "SG", "IN", "JP", "AU"]
 
 
 def psiphon_region_order(codes: list[str]) -> list[str]:
@@ -5654,7 +5665,10 @@ PORT=__PORT__
 # Адрес, через который ходит xray: проверять туннель стоит тем же путём
 HOST=__HOST__
 LOG=__LOG__
+# Основной список стран и запасной — его очередь, когда основной закончился.
+# Запасного может не быть, тогда сторож работает по одному списку
 COUNTRIES=__COUNTRIES__
+LAST_RESORT=__LAST_RESORT__
 BAD_LANGS=__BAD_LANGS__
 # Страны, где Gemini недоступен: локаль с таким регионом (en-IR и т. п.) — брак
 BAD_REGIONS=__BAD_REGIONS__
@@ -5690,8 +5704,14 @@ SPEED_BYTES=2000000
 # Перебор стран: сколько пробовать за заход и сколько ждать, если ни одна не
 # подошла. Каждая попытка перезапускает контейнер и рвёт соединения, а повтор
 # через пару минут дал бы тот же результат.
-MAX_TRIES=4
+# MAX_TRIES — на каждый из двух списков.
+MAX_TRIES=6
 HOLD_SECS=3600
+# Как часто из запасной страны пробовать вернуться в основной список
+RETURN_EVERY=21600
+# Общая на все туннели: пока один чинится или возвращается, другой не начинает
+# возврат, и пользователям есть куда уйти
+LOCK=/run/psiphon-watchdog.lock
 
 log() { echo "[$(date '+%F %T')] $*" >> "$LOG"; }
 rnd() { echo $(( RANDOM % ($2 - $1 + 1) + $1 )); }
@@ -5801,6 +5821,13 @@ check_google() {
     rm -f "$jar"; return 1
   fi
 
+  # В основном списке — страны, где работают задания Gemini. Если выход там,
+  # а Google относит его адрес к стране из запасного списка, заданий не будет
+  if [ -n "$gcountry" ] && in_main && grep -qx "$gcountry" "$LAST_RESORT"; then
+    LAST_LOCALE="$LAST_LOCALE; Gemini видит страну $gcountry из запасного списка"
+    rm -f "$jar"; return 1
+  fi
+
   # Главное — пробный вопрос. С декабря 2026 года Google отказывает в ответе
   # (код 1060, «Gemini недоступен в вашем регионе») выходам Psiphon, у которых
   # страница выглядит доступной, и наоборот, отвечает на выходе, где флаг
@@ -5864,6 +5891,11 @@ current_region() {
   grep -oE 'EGRESS_REGION=[A-Z]{2}' "$COMPOSE" | head -n1 | cut -d= -f2
 }
 
+# Запасной список есть, и туннель сейчас стоит в стране из основного
+in_main() { [ -s "$LAST_RESORT" ] && grep -qx "$(current_region)" "$COUNTRIES"; }
+# Запасной список есть, и туннель сейчас стоит в стране из него
+in_last_resort() { [ -s "$LAST_RESORT" ] && ! grep -qx "$(current_region)" "$COUNTRIES"; }
+
 # Перезапуск Psiphon с чистого листа. Клиент помнит сервер, к которому
 # подключался в прошлый раз, и после перезапуска возвращается к нему же, даже
 # если тот перегружен: так туннель неделями отдаёт 10–50 КБ/с, хотя свежий в
@@ -5925,10 +5957,10 @@ refresh() {
   return 1
 }
 
-rotate() {
-  local now region tried=0 best="" best_speed=0
-  now=$(current_region)
-  log "текущая страна $now — подбираю замену"
+# Перебирает страны из файла $1, кроме $now, до первой подходящей. Самую быструю
+# из медленных запоминает в best. now, best и best_speed задаёт вызывающий.
+try_list() {
+  local region tried=0
   while read -r region; do
     [ -z "$region" ] && continue
     [ "$region" = "$now" ] && continue
@@ -5944,7 +5976,19 @@ rotate() {
          if [ "$LAST_SPEED" -gt "$best_speed" ]; then best=$region; best_speed=$LAST_SPEED; fi ;;
       *) log "$region: туннель не отвечает, пробую дальше" ;;
     esac
-  done < "$COUNTRIES"
+  done < "$1"
+  return 1
+}
+
+rotate() {
+  local now region best="" best_speed=0
+  now=$(current_region)
+  log "текущая страна $now — подбираю замену"
+  try_list "$COUNTRIES" && return 0
+  if [ -s "$LAST_RESORT" ]; then
+    log "основной список закончился — пробую запасной"
+    try_list "$LAST_RESORT" && return 0
+  fi
   # Хорошей страны нет. Медленный, но рабочий туннель лучше никакого: берём
   # самую быструю из рабочих, а если рабочих не было — возвращаем исходную
   region=${best:-$now}
@@ -5955,6 +5999,32 @@ rotate() {
   return 1
 }
 
+# Отвечает ли хоть один соседний туннель. Если туннель единственный — да:
+# ждать некого
+neighbour_ok() {
+  local d p found=0
+  for d in /opt/psiphon /opt/psiphon-[2-4]; do
+    [ "$d" != "$DIR" ] && [ -f "$d/docker-compose.yml" ] || continue
+    found=1
+    p=$(grep -oE '[0-9]+:1080"' "$d/docker-compose.yml" | head -n1 | cut -d: -f1)
+    curl -s -x "socks5h://$HOST:$p" --max-time 15 \
+      https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -q '^loc=' && return 0
+  done
+  [ $found -eq 0 ]
+}
+
+# Попытка вернуться из запасной страны в основной список. Не вышло — назад в
+# ту же страну: она работала
+go_back() {
+  local now best="" best_speed=0
+  now=$(current_region)
+  log "страна $now из запасного списка — пробую вернуться в основной"
+  try_list "$COUNTRIES" && return 0
+  log "основной список пока не подходит — возвращаю $now"
+  switch_region "$now" || log "$now: туннель не построился"
+  return 1
+}
+
 [ -f "$COMPOSE" ] || { log "нет $COMPOSE — сторож остановлен"; exit 1; }
 log "сторож запущен: обычная пауза ${OK_MIN}-${OK_MAX}с, после сбоя ${FAIL_MIN}-${FAIL_MAX}с, медленно — меньше $(LAST_SPEED=$SLOW_SPEED human_speed)"
 
@@ -5962,10 +6032,26 @@ fails=0
 last_country=""
 last_full=0
 hold_until=0
+return_at=$(( $(date +%s) + RETURN_EVERY ))
 
 while true; do
   now=$(date +%s)
   country=$(exit_country)
+
+  # Туннель исправен, но стоит в запасной стране — пора попробовать основные.
+  # Блокировка занята или сосед не отвечает — попытка откладывается до
+  # следующего круга, чтобы пользователи не остались совсем без туннеля
+  if [ -n "$country" ] && [ $fails -eq 0 ] && [ "$now" -ge $return_at ] && in_last_resort; then
+    exec 9>"$LOCK"
+    if flock -n 9 && neighbour_ok; then
+      go_back
+      return_at=$(( $(date +%s) + RETURN_EVERY ))
+      last_full=0
+      last_country=""
+      country=$(exit_country)
+    fi
+    exec 9>&-
+  fi
 
   if [ -z "$country" ]; then
     rc=2                                  # туннель не отвечает
@@ -6008,13 +6094,19 @@ while true; do
   # Одиночный сбой не повод дёргать контейнер: сеть моргает, Psiphon
   # переподключается. Медленно — сигнал ещё более шумный, поэтому порог выше.
   # Закрытый Gemini лечится сменой страны, с неё и начинаем; в остальных
-  # случаях сначала сброс базы в той же стране.
+  # случаях сначала сброс базы в той же стране. Исключение — страна из
+  # основного списка при наличии запасного: там брак чаще отдельный адрес, а
+  # не вся страна, и сброс базы даёт другой.
   if [ $fails -ge $need ]; then
+    exec 9>"$LOCK"
+    flock -n 9    # занято — всё равно чиним: туннель уже не работает
     if [ "$(date +%s)" -lt $hold_until ]; then
       # Недавний перебор ничего не дал — ждём его окончания и проверяем реже
       pause=$(rnd $OK_MIN $OK_MAX)
-    elif { [ $rc -ne 1 ] && refresh; } || rotate; then
+    elif { { [ $rc -ne 1 ] || in_main; } && refresh; } || rotate; then
+      exec 9>&-
       fails=0
+      return_at=$(( $(date +%s) + RETURN_EVERY ))
       last_country=$(exit_country)
       last_full=$(date +%s)
       sleep "$(rnd $OK_MIN $OK_MAX)"
@@ -6024,6 +6116,7 @@ while true; do
       log "следующий перебор — не раньше чем через $((HOLD_SECS / 60)) мин"
       pause=$(rnd $OK_MIN $OK_MAX)
     fi
+    exec 9>&-
   fi
 
   sleep "$pause"
@@ -6068,12 +6161,19 @@ def psiphon_logrotate_conf(t: PsiphonTunnel) -> str:
 """
 
 
-def psiphon_watchdog_countries(current: str) -> list[str]:
-    """Кандидаты — страны, где Gemini работает; текущая идёт первой строкой,
-    чтобы после перебора сторож вернулся к ней при следующей проверке."""
+def psiphon_watchdog_countries(current: str) -> tuple[list[str], list[str]]:
+    """Страны для сторожа: основной список и запасной.
+
+    Текущая идёт первой, чтобы сторож начинал с неё. Если она из PSIPHON_TASKS,
+    основной список — страны, где работают задания Gemini, а остальные ждут в
+    запасном. Если при установке выбрали другую страну, выбор важнее заданий:
+    список один, по скорости, а запасной пуст."""
     candidates = psiphon_region_order([c for c, _ in PSIPHON_REGIONS
                                        if c not in ("RS", "UA", "IN")])
-    return [current] + [c for c in candidates if c != current]
+    if current in PSIPHON_TASKS:
+        return ([current] + [c for c in PSIPHON_TASKS if c != current],
+                [c for c in candidates if c not in PSIPHON_TASKS])
+    return [current] + [c for c in candidates if c != current], []
 
 
 def _setup_psiphon_watchdog(current: str,
@@ -6084,7 +6184,9 @@ def _setup_psiphon_watchdog(current: str,
     У каждого туннеля свой сторож: он проверяет свой порт, и закрытый Gemini
     или застрявший сервер в одном туннеле не прячется за исправным соседом."""
     t = t or psiphon_tunnel(1)
-    write_file(t.countries, "\n".join(psiphon_watchdog_countries(current)) + "\n")
+    main, last_resort = psiphon_watchdog_countries(current)
+    write_file(t.countries, "\n".join(main) + "\n")
+    write_file(t.last_resort, "".join(f"{c}\n" for c in last_resort))
 
     body = (PSIPHON_WATCHDOG_BODY
             .replace("__DIR__", shlex.quote(t.dir))
@@ -6092,6 +6194,7 @@ def _setup_psiphon_watchdog(current: str,
             .replace("__HOST__", shlex.quote(host))
             .replace("__LOG__", shlex.quote(t.log))
             .replace("__COUNTRIES__", shlex.quote(t.countries))
+            .replace("__LAST_RESORT__", shlex.quote(t.last_resort))
             .replace("__BAD_LANGS__", shlex.quote(BAD_LANGS))
             .replace("__BAD_REGIONS__", shlex.quote(BAD_REGIONS)))
     write_file(t.watchdog, body, mode=0o755)
@@ -6111,7 +6214,7 @@ def _setup_psiphon_watchdog(current: str,
     console.print(f"[green]✓ Сторож туннеля {t.n} включён: проверка каждые "
                   "5–15 минут, после сбоя — через 30–120 секунд[/green]")
     console.print(f"[dim]Журнал: {t.log} (ротация: {t.logrotate}), "
-                  f"список стран: {t.countries}[/dim]")
+                  f"страны: {t.countries}, запасные: {t.last_resort}[/dim]")
 
 
 def psiphon_outbound_reference(socks_address: str, count: int = 1) -> str:
@@ -6225,7 +6328,8 @@ def psiphon_tunnel_regions(egress: str, count: int) -> list[str]:
     """Страна для каждого туннеля: первый — выбранная, остальные — следующие
     по скорости. Страны разные, чтобы туннели гарантированно легли на разные
     серверы Psiphon: в одной стране свежие клиенты часто выбирают один и тот же."""
-    rest = [c for c in psiphon_watchdog_countries(egress) if c != egress]
+    main, last_resort = psiphon_watchdog_countries(egress)
+    rest = [c for c in main + last_resort if c != egress]
     return [egress] + rest[:count - 1]
 
 
